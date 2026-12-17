@@ -2,34 +2,58 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.nn import GENConv
+from torch_geometric.utils import degree, scatter, softmax
 torch.manual_seed(0)
+
+
+class WeightedGENConv(GENConv):
+    """GENConv whose messages are scaled by a per-edge weight.
+
+    NeuralSparse needs the (continuous) edge weights produced by the
+    Gumbel-Softmax sampler to take part in message passing, otherwise no
+    gradient reaches the sparsification network.
+    """
+
+    def forward(self, x, edge_index, edge_attr=None, edge_weight=None, size=None):
+        self._edge_weight = edge_weight
+        try:
+            return super().forward(x, edge_index, edge_attr, size)
+        finally:
+            self._edge_weight = None
+
+    def message(self, x_j, edge_attr):
+        msg = super().message(x_j, edge_attr)
+        if getattr(self, '_edge_weight', None) is not None:
+            msg = msg * self._edge_weight.view(-1, 1)
+        return msg
+
 
 # Define a Graph Convolutional Network (GCN) using GENConv layers
 class GCN(torch.nn.Module):
     def __init__(self, in_channels, hidden_channels, out_channels, edge_dim):
         super().__init__()
-        self.conv1 = GENConv(in_channels, hidden_channels, edge_dim=edge_dim)
-        self.conv2 = GENConv(hidden_channels, out_channels, edge_dim=edge_dim)
+        self.conv1 = WeightedGENConv(in_channels, hidden_channels, edge_dim=edge_dim)
+        self.conv2 = WeightedGENConv(hidden_channels, out_channels, edge_dim=edge_dim)
 
-    def forward(self, x, edge_index, edge_attr=None):
-        x = self.conv1(x, edge_index, edge_attr)  # First convolution
+    def forward(self, x, edge_index, edge_attr=None, edge_weight=None):
+        x = self.conv1(x, edge_index, edge_attr, edge_weight)  # First convolution
         x = F.relu(x)  # Apply ReLU activation
-        x = self.conv2(x, edge_index, edge_attr)  # Second convolution
+        x = self.conv2(x, edge_index, edge_attr, edge_weight)  # Second convolution
         return x
 
-# Define a GumbelGCN for node classification
+
+# Define a GumbelGCN (NeuralSparse) for node classification
 class GumbelGCN(nn.Module):
     def __init__(self, input_dim, output_dim, edge_feature_dim, k, device, hidden1=16, hidden2=16, temperature=1.0):
         """
-        GumbelGCN for node classification.
+        GumbelGCN (NeuralSparse) for node classification.
 
         Args:
         - input_dim (int): Node feature size.
         - output_dim (int): Number of classes.
         - edge_feature_dim (int): Edge feature dimension.
-        - k (int): Number of top edges to keep.
+        - k (int): Number of edges kept per node.
         - hidden1, hidden2 (int): Hidden layer sizes.
-        - weight_decay (float): L2 regularization.
         - temperature (float): Gumbel-Softmax temperature.
         """
         super(GumbelGCN, self).__init__()
@@ -41,24 +65,85 @@ class GumbelGCN(nn.Module):
         self.edge_feature_dim = edge_feature_dim
         self.device = device
 
-        # Edge feature transformation layer
-        self.MLP = nn.Linear(edge_feature_dim + 2 * input_dim, 1)
+        # Sparsification network: scores edge (u, v) from [x_u, x_v, e_uv].
+        # A hidden layer is needed: with a single linear layer the x_u term is
+        # constant within u's neighbourhood and cancels out in the softmax.
+        self.MLP = nn.Sequential(
+            nn.Linear(edge_feature_dim + 2 * input_dim, hidden1),
+            nn.ReLU(),
+            nn.Linear(hidden1, 1),
+        )
 
         # GCN layers
         self.conv = GCN(input_dim, hidden1, hidden2, edge_feature_dim)
-        
+
         # Fully connected output layer
         self.fc = nn.Linear(hidden2, output_dim)
 
-    def sample_gumbel(self, shape, eps=1e-20):
-        """Samples from a Gumbel distribution."""
-        U = torch.rand(shape, device=self.device)
-        return -torch.log(-torch.log(U + eps) + eps)
+    def sample_gumbel(self, shape, device):
+        """Samples from a standard Gumbel distribution."""
+        return -torch.empty(shape, device=device).exponential_().log()
 
-    def gumbel_softmax(self, logits, training=True):
-        """Applies the Gumbel-Softmax trick."""
-        noise = self.sample_gumbel(logits.shape) if training else 0
-        return F.softmax((logits + noise) / self.temperature, dim=-1)
+    @staticmethod
+    def topk_per_node(score, index, num_nodes, k):
+        """Boolean mask selecting, for every node, the k edges with the highest score."""
+        num_edges = score.numel()
+        # Sort by score, then (stably) by node, so every node's edges are
+        # contiguous and in descending score order.
+        perm = torch.argsort(score, descending=True)
+        perm = perm[torch.argsort(index[perm], stable=True)]
+        deg = degree(index, num_nodes, dtype=torch.long)
+        start = torch.cumsum(deg, 0) - deg
+        rank = torch.arange(num_edges, device=score.device) - start[index[perm]]
+        mask = torch.zeros(num_edges, dtype=torch.bool, device=score.device)
+        mask[perm[rank < k]] = True
+        return mask
+
+    def sparsify(self, num_nodes, edge_index, edge_attr, x, training=True):
+        """
+        Returns the sparsified edge_index, edge_attr and edge weights.
+
+        Each node keeps (at most) k incoming edges. Messages flow
+        edge_index[0] -> edge_index[1], so the neighbourhood of node u is the
+        set of edges whose target is u.
+        """
+        src, dst = edge_index
+        feats = torch.cat([x[dst], x[src], edge_attr], dim=-1)
+        # Unnormalised log-probabilities z_{u,v}; pi_{u,.} = softmax over u's neighbours.
+        logits = self.MLP(feats).squeeze(-1)
+
+        if training:
+            # Sample k edges per node *without replacement* (paper, Sec. 4), each
+            # as a relaxed one-hot Gumbel-Softmax vector over u's neighbourhood:
+            #   x_{u,v} = softmax((log pi_{u,v} + g_v) / tau)
+            # softmax((log pi + g) / tau) == softmax((logits + g) / tau) within a
+            # neighbourhood, because the normaliser of pi cancels.
+            # Successive argmaxes of the same perturbed logits, with already
+            # chosen edges masked out, are exactly k draws without replacement.
+            perturbed = logits + self.sample_gumbel(logits.shape, logits.device)
+            keep = torch.zeros_like(logits, dtype=torch.bool)
+            weight = torch.zeros_like(logits)
+            for _ in range(self.k):
+                # Finite mask (not -inf) so exhausted neighbourhoods give no NaNs.
+                masked = perturbed.masked_fill(keep, -1e9)
+                y = softmax(masked / self.temperature, dst, num_nodes=num_nodes)
+                weight = weight + y
+                y_max = scatter(y, dst, dim=0, dim_size=num_nodes, reduce='max')
+                keep = keep | (y == y_max[dst])
+            # Edge weight = sum of the k relaxed one-hot samples (capped at 1).
+            weight = weight.clamp(max=1.0)
+        else:
+            # Deterministic sparsification at inference: top-k edges by pi.
+            keep = self.topk_per_node(logits, dst, num_nodes, self.k)
+            weight = torch.ones_like(logits)
+
+        # Nodes with at most k neighbours keep all of them.
+        deg = degree(dst, num_nodes, dtype=torch.long)
+        small = deg[dst] <= self.k
+        keep = keep | small
+        weight = torch.where(small, torch.ones_like(weight), weight)
+
+        return edge_index[:, keep], edge_attr[keep], weight[keep]
 
     def forward(self, num_nodes, edge_index, edge_attr, x, node_mask, training=True):
         """
@@ -72,66 +157,10 @@ class GumbelGCN(nn.Module):
         - node_mask (Tensor): Node mask.
         - training (bool): Training mode.
         """
-        if training:
-            # Create adjacency matrix
-            adj_batch = torch.sparse_coo_tensor(edge_index, torch.ones(edge_index.size(1), device=self.device), (num_nodes, num_nodes), device=self.device).to_dense()
+        new_edge_index, new_edge_attr, edge_weight = self.sparsify(num_nodes, edge_index, edge_attr, x, training=training)
 
-            # Create node embeddings
-            node_embedding = x.unsqueeze(-1).repeat(1, 1, num_nodes)
-
-            # Create neighbor embeddings
-            neighbor_embedding = torch.zeros((num_nodes, self.input_dim, num_nodes), device=self.device)
-            for u in range(num_nodes):
-                neighbors = edge_index[1, edge_index[0] == u]
-                for v in neighbors:
-                    neighbor_embedding[u, :, v] = x[v]
-
-            # Create edge embeddings
-            edge_embedding = torch.zeros((num_nodes, edge_attr.size(1), num_nodes), device=self.device)
-            for u in range(num_nodes):
-                neighbors = edge_index[1, edge_index[0] == u]
-                for v in neighbors:
-                    mask = (edge_index[0] == u) & (edge_index[1] == v)
-                    edge_embedding[u, :, v] = edge_attr[mask].squeeze()
-
-            # Concatenate all features
-            all_feats = torch.cat([node_embedding, neighbor_embedding, edge_embedding], dim=1).transpose(1, 2)
-
-            # Compute scores using MLP
-            score = self.MLP(all_feats).squeeze()
-            score[adj_batch == 0] = -1e9  # Mask non-adjacent nodes
-            z = F.softmax(score, dim=-1)
-            z = self.gumbel_softmax(z, training=training)
-
-            # Get top-k indices for each node
-            top_k_indices = torch.topk(z, self.k, dim=-1).indices
-
-            # Create new edge index
-            new_edge_index = torch.cat([
-                torch.arange(num_nodes, device=edge_index.device).view(-1, 1).expand(-1, self.k).reshape(-1, 1),
-                top_k_indices.reshape(-1, 1)
-            ], dim=-1).t()
-
-            # Filter valid edges based on z values
-            valid_mask = z[new_edge_index[0], new_edge_index[1]] > 0
-            new_edge_index = new_edge_index[:, valid_mask]
-
-            # Extract edge attributes
-            edge_attr_indices = (edge_index[0].view(1, -1) == new_edge_index[0].view(-1, 1)) & \
-                                (edge_index[1].view(1, -1) == new_edge_index[1].view(-1, 1))
-            edge_attr_indices = edge_attr_indices.float().argmax(dim=-1)
-
-            if edge_attr_indices.numel() > 0:
-                new_edge_attr = edge_attr[edge_attr_indices]
-            else:
-                new_edge_attr = torch.empty((0, edge_attr.shape[1]), device=edge_attr.device)
-
-        else:
-            new_edge_index = edge_index
-            new_edge_attr = edge_attr
-
-        # Apply GCN layers
-        x = self.conv(x, new_edge_index, new_edge_attr)
+        # Apply GCN layers on the sparsified graph
+        x = self.conv(x, new_edge_index, new_edge_attr, edge_weight)
         x = F.relu(x)
         x = self.fc(x)
         x = x[node_mask != 0]

@@ -1,11 +1,16 @@
+import math
+import os
+import random
+import numpy as np
 import torch
-from ogb.nodeproppred import PygNodePropPredDataset
+from ogb.nodeproppred import PygNodePropPredDataset, Evaluator
 from tqdm import tqdm
 from torch_geometric.loader import RandomNodeLoader
+from torch_geometric.data.data import DataEdgeAttr, DataTensorAttr
+from torch_geometric.data.storage import GlobalStorage
 from torch_geometric.utils import scatter
 from model_sparse import GumbelGCN
 from model_normal import NormalGCN
-from sklearn.metrics import roc_auc_score
 torch.manual_seed(0)
 
 def train_eval(
@@ -25,10 +30,23 @@ def train_eval(
     input_dim=8,
     output_dim=112,
     edge_feature_dim=8,
+    anneal_rate=1e-3,
+    anneal_every=100,
+    num_samples=1,
+    seed=0,
     ):
+
+    # Seed everything (model init, Gumbel noise, random node partitions)
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
     
     # Load the dataset
-    dataset = PygNodePropPredDataset('ogbn-proteins', root=data_dir)
+    # ogb calls torch.load on its processed file; since torch 2.6 that only allows
+    # allowlisted classes (weights_only=True), so allowlist PyG's data classes
+    # instead of disabling the check.
+    with torch.serialization.safe_globals([DataEdgeAttr, DataTensorAttr, GlobalStorage]):
+        dataset = PygNodePropPredDataset('ogbn-proteins', root=data_dir)
     splitted_idx = dataset.get_idx_split()
     data = dataset[0]
     data.node_species = None
@@ -73,6 +91,10 @@ def train_eval(
         save_path = './sparse_wts/'
     else:
         save_path = './normal_wts/'
+    os.makedirs(save_path, exist_ok=True)
+
+    # Standard OGB metric: ROC-AUC per task over the whole split, averaged over the 112 tasks
+    evaluator = Evaluator('ogbn-proteins')
 
     # Define the loss function
     criterion = torch.nn.BCEWithLogitsLoss()
@@ -80,6 +102,7 @@ def train_eval(
     patience = 10
     best_val = float('-inf')
     patience_counter = 0
+    step = 0
 
     # Training loop
     for epoch in range(1, epochs + 1):
@@ -103,11 +126,19 @@ def train_eval(
             # Zero the gradients
             optimizer.zero_grad()
             
-            # Forward pass
-            logits = model(num_nodes, edge_index, edge_attr, x, train_mask, training=True)
+            # Temperature annealing (paper, Sec. 5): tau = max(tau_min, exp(-r * step)),
+            # updated every `anneal_every` steps. anneal_rate <= 0 keeps tau fixed.
+            if mode == 'sparse' and anneal_rate > 0 and step % anneal_every == 0:
+                model.temperature = max(temperature, math.exp(-anneal_rate * step))
+            step += 1
 
-            # Compute the loss
-            loss = criterion(logits, y)
+            # Forward pass + loss. NeuralSparse (Algorithm 1) draws l sparsified
+            # subgraphs per step and averages the loss over them.
+            n_samples = num_samples if mode == 'sparse' else 1
+            loss = 0
+            for _ in range(n_samples):
+                logits = model(num_nodes, edge_index, edge_attr, x, train_mask, training=True)
+                loss = loss + criterion(logits, y) / n_samples
             
             # Backward pass and optimization
             loss.backward()
@@ -127,7 +158,7 @@ def train_eval(
         pbar = tqdm(total=len(val_loader))
         pbar.set_description(f'Validation epoch: {epoch:03d}')
 
-        val_total = val_total_examples = 0
+        val_true, val_pred = [], []
 
         # Iterate over the validation data
         for data in val_loader:
@@ -149,19 +180,24 @@ def train_eval(
 
             probs = torch.sigmoid(logits)
 
-            val_total+= roc_auc_score(y.cpu().numpy(), probs.detach().cpu().numpy())
-            val_total_examples+=1
+            val_true.append(y.cpu())
+            val_pred.append(probs.detach().cpu())
 
             # Update the progress bar
             pbar.update(1)
 
         pbar.close()
 
+        val_auc = evaluator.eval({'y_true': torch.cat(val_true), 'y_pred': torch.cat(val_pred)})['rocauc']
+
         torch.save(model.state_dict(), save_path + 'curr_model.pth')
 
+        tau = f', tau: {model.temperature:.4f}' if mode == 'sparse' else ''
+        print(f'Epoch: {epoch:03d}, Train Loss: {train_total_loss / train_total_examples:.4f}, Val ROC AUC: {val_auc:.4f}{tau}')
+
         # Early stopping
-        if val_total > best_val:
-            best_val = val_total
+        if val_auc > best_val:
+            best_val = val_auc
             patience_counter = 0
             torch.save(model.state_dict(), save_path + 'best_model.pth')
 
@@ -171,7 +207,6 @@ def train_eval(
                 print(f'Early stopping at epoch: {epoch}')
                 break
 
-        print(f'Epoch: {epoch:03d}, Train Loss: {train_total_loss / train_total_examples:.4f}, Val ROC AUC: {val_total / val_total_examples:.4f}')
         torch.cuda.empty_cache()
         print()
 
@@ -189,7 +224,7 @@ def train_eval(
     pbar = tqdm(total=len(test_loader))
     pbar.set_description(f'Testing')
 
-    test_total = test_total_examples = 0
+    test_true, test_pred = [], []
 
     # Iterate over the test data
     for data in test_loader:
@@ -211,14 +246,16 @@ def train_eval(
 
         probs = torch.sigmoid(logits)
 
-        test_total+= roc_auc_score(y.cpu().numpy(), probs.detach().cpu().numpy())
-        test_total_examples+=1
+        test_true.append(y.cpu())
+        test_pred.append(probs.detach().cpu())
 
         # Update the progress bar
         pbar.update(1)
 
     pbar.close()
 
-    print(f'Test ROC AUC: {test_total / test_total_examples:.4f}')
+    test_auc = evaluator.eval({'y_true': torch.cat(test_true), 'y_pred': torch.cat(test_pred)})['rocauc']
+    print(f'Best Val ROC AUC: {best_val:.4f}, Test ROC AUC: {test_auc:.4f}')
+    return best_val, test_auc
     torch.cuda.empty_cache()
 
