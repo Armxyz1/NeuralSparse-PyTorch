@@ -1,4 +1,4 @@
-torch==2.7.1
+torch>=2.13.0,<2.16  # >=2.13.0 fixes the open Dependabot advisories; 2.16 breaks torch_geometric 2.8.1 (torch.jit.script removed)
 torch_geometric
 ogb
 scikit-learn
